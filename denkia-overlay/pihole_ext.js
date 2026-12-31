@@ -292,8 +292,9 @@
   /* ---- API ---- */
   async function s3Api(params, timeoutMs) {
     if (cfg.s3Pass) syncNativeAuth();
+    const qs = new URLSearchParams(params || {}).toString();
     const t0 = performance.now();
-    const txt = await nativePost(`http://${cfg.s3Ip}/pihole/api`, JSON.stringify(params || {}), timeoutMs || 3500);
+    const txt = await nativeGet(`http://${cfg.s3Ip}/pihole/api?${qs}`, timeoutMs || 6000);
     state.rttMs = Math.round(performance.now() - t0);
     state.mode = 'lan';
     state.lastErr = '';
@@ -319,7 +320,7 @@
 
   async function pollStats() {
     try {
-      const d = await s3Api({ action: 'stats' }, 3500);
+      const d = await s3Api({ action: 'mini' }, 6000);
       if (d && d.ok) {
         if (Date.now() >= state.lockUntil) {
           if (!state.c3Online) {
@@ -332,8 +333,10 @@
         state.blocked = Number(d.blocked || 0);
         state.domains = Number(d.domains_total || 0);
         if (d.c3_online) state.c3Online = true;
-        state.s3Temp = d.sys && d.sys.temp_c != null ? Number(d.sys.temp_c).toFixed(1) + '°C' : '';
-        state.c3Temp = d.c3_sys && d.c3_sys.temp_c != null ? Number(d.c3_sys.temp_c).toFixed(1) + '°C' : '';
+        const s3t = d.s3_temp != null ? d.s3_temp : (d.sys && d.sys.temp_c);
+        const c3t = d.c3_temp != null ? d.c3_temp : (d.c3_sys && d.c3_sys.temp_c);
+        state.s3Temp = s3t != null ? Number(s3t).toFixed(1) + '°C' : '';
+        state.c3Temp = c3t != null ? Number(c3t).toFixed(1) + '°C' : '';
         const devs = d.wol_devices || [];
         const st = d.wol_status || {};
         const dk = devs.find(x => String(x.name || '').toUpperCase() === 'DENKIA') || devs[0];
@@ -639,6 +642,12 @@
     badge.textContent = state.mode === 'lan'
       ? `LAN • ${state.rttMs}ms`
       : (state.mode === 'mqtt' ? '5G MQTT' : (state.mode === 'auth' ? '🔑 Senha S3' : 'Offline'));
+    const errEl = document.getElementById('dkErr');
+    if (errEl) {
+      const showErr = (state.mode === 'off' || state.mode === 'auth') && !!state.lastErr;
+      errEl.classList.toggle('show', showErr);
+      errEl.textContent = showErr ? `S3 (${cfg.s3Ip}): ${state.lastErr}` : '';
+    }
 
     const editBtn = document.getElementById('dkBtnEdit');
     if (editBtn) editBtn.classList.toggle('active', !!ui.editing);
@@ -763,6 +772,7 @@
         `<div class="dk-hidden-chips" id="dkHiddenChips"></div>` +
       `</div>` +
       `<div class="dk-body">` +
+        `<div class="dk-err" id="dkErr"></div>` +
         `<div class="dk-kpis" id="dkKpis">` +
           `<div class="dk-kpi"><div class="l">Consultas</div><div class="v" id="dkKTotal">0</div></div>` +
           `<div class="dk-kpi"><div class="l">Bloq.</div><div class="v a" id="dkKBlk">0</div></div>` +

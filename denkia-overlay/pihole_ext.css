@@ -332,3 +332,14 @@
   color: #fde68a;
 }
 .dk-upd-bar.show { display: flex; }
+.dk-err {
+  display: none;
+  font-size: 0.7rem;
+  color: #fca5a5;
+  background: rgba(239,68,68,.12);
+  border: 1px solid rgba(239,68,68,.3);
+  border-radius: 8px;
+  padding: 5px 8px;
+  word-break: break-word;
+}
+.dk-err.show { display: block; }
