@@ -319,3 +319,15 @@
   white-space: nowrap;
 }
 .dk-toast.show { display: block; }
+.dk-upd-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 11px;
+  background: rgba(245,158,11,.14);
+  border-bottom: 1px solid rgba(245,158,11,.4);
+  font-size: 0.74rem;
+  color: #fde68a;
+}
+.dk-upd-bar.show { display: flex; }

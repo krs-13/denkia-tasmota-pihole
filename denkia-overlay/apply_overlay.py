@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Apply the isolated DenkIA Pi-hole overlay onto upstream plafond-led-app."""
 
+import os
 from pathlib import Path
 import re
 import shutil
@@ -54,12 +55,29 @@ def main() -> int:
         )
     ))
 
-    # 3. Side-by-side applicationId (keep namespace untouched for Java compilation)
-    patch_file(GRADLE, lambda s: re.sub(
-        r"applicationId\s+'nl\.dijkman\.plafondled'",
-        f"applicationId '{NEW_PKG}'",
-        s,
-    ))
+    # 3. Side-by-side applicationId + strictly increasing DenkIA versionCode
+    build_num = int(os.environ.get("DENKIA_BUILD_NUM", "0") or "0")
+    def patch_gradle(s: str) -> str:
+        s = re.sub(
+            r"applicationId\s+'nl\.dijkman\.plafondled'",
+            f"applicationId '{NEW_PKG}'",
+            s,
+        )
+        if build_num > 0:
+            mc = re.search(r"versionCode\s+(\d+)", s)
+            mv = re.search(r"versionName\s+'([^']+)'", s)
+            if mc:
+                up_code = int(mc.group(1))
+                dk_code = up_code * 1000 + build_num
+                s = re.sub(r"versionCode\s+\d+", f"versionCode {dk_code}", s, count=1)
+                print(f"versionCode: {up_code} -> {dk_code}")
+            if mv:
+                up_name = mv.group(1)
+                dk_name = f"{up_name}-denkia.{build_num}"
+                s = re.sub(r"versionName\s+'[^']+'", f"versionName '{dk_name}'", s, count=1)
+                print(f"versionName: {up_name} -> {dk_name}")
+        return s
+    patch_file(GRADLE, patch_gradle)
 
     # 4. App label + FileProvider authority + intent scheme collision avoidance
     patch_file(MANIFEST, lambda s: (

@@ -389,6 +389,62 @@
     toast('Layout Pi-hole restaurado!');
   }
 
+  const DK_UPD_API = 'https://api.github.com/repos/krs-13/denkia-tasmota-pihole/releases/latest';
+  let dkLatest = null;
+
+  async function checkDenkiaUpdate(manual) {
+    const stEl = document.getElementById('dkSetStatus');
+    const bar = document.getElementById('dkUpdBar');
+    const txt = document.getElementById('dkUpdTxt');
+    try {
+      let curCode = 0;
+      let curVer = '';
+      if (window.Tasmota && window.Tasmota.appInfo) {
+        const info = JSON.parse(window.Tasmota.appInfo() || '{}');
+        curCode = Number(info.code || 0);
+        curVer = info.version || '';
+      }
+      if (manual && stEl) stEl.textContent = 'Verificando atualizações no GitHub...';
+      const raw = await nativeGet(DK_UPD_API, 10000);
+      const rel = JSON.parse(raw || '{}');
+      if (!rel || !rel.tag_name) throw new Error('sem release');
+      const mc = String(rel.body || '').match(/versionCode:\s*(\d+)/);
+      const rCode = mc ? Number(mc[1]) : 0;
+      const rName = rel.name || rel.tag_name;
+      const apk = (rel.assets || []).find(a => /\.apk$/i.test(a.name));
+      dkLatest = { code: rCode, name: rName, apk };
+      if (rCode > curCode && apk) {
+        if (txt) txt.textContent = `Nova versão: ${rName}`;
+        if (bar) bar.classList.add('show');
+        if (stEl && manual) stEl.textContent = `Atualização disponível: ${rName} (atual: ${curVer || curCode}).`;
+        if (manual) toast(`Nova versão disponível: ${rName}`);
+      } else {
+        if (bar) bar.classList.remove('show');
+        if (stEl && manual) stEl.textContent = `Você já está na última versão (${curVer || rName}).`;
+        if (manual) toast('DenkIA já está atualizado!');
+      }
+    } catch (e) {
+      if (manual && stEl) stEl.textContent = 'Falha ao checar GitHub: ' + String((e && e.message) || e).slice(0, 60);
+    }
+  }
+
+  function triggerNativeUpdate() {
+    try {
+      if (typeof openSheet === 'function' && typeof checkUpdate === 'function') {
+        openSheet('about');
+        setTimeout(() => { try { checkUpdate(); } catch (e) {} }, 250);
+        return;
+      }
+      if (typeof checkUpdate === 'function') { checkUpdate(); return; }
+    } catch (e) {}
+    if (dkLatest && dkLatest.apk && dkLatest.apk.browser_download_url) {
+      try {
+        if (window.Tasmota && window.Tasmota.openUrl) { window.Tasmota.openUrl(dkLatest.apk.browser_download_url); return; }
+      } catch (e) {}
+      window.open(dkLatest.apk.browser_download_url, '_blank');
+    }
+  }
+
   function openExternalPihole() {
     const url = `http://${cfg.s3Ip}/pihole`;
     try {
@@ -567,6 +623,7 @@
       `<div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:2px">` +
       `<button type="button" class="dk-btn amber" id="dkSetSave">Salvar</button>` +
       `<button type="button" class="dk-btn" id="dkSetTest">Testar Conexão</button>` +
+      `<button type="button" class="dk-btn" id="dkSetUpd">Verificar Atualização</button>` +
       `<button type="button" class="dk-btn" id="dkSetExt">Navegador</button>` +
       `</div>`;
 
@@ -576,6 +633,7 @@
 
     document.getElementById('dkSetSave').addEventListener('click', () => saveFromSettings(false));
     document.getElementById('dkSetTest').addEventListener('click', () => saveFromSettings(true));
+    document.getElementById('dkSetUpd').addEventListener('click', () => { checkDenkiaUpdate(true); triggerNativeUpdate(); });
     document.getElementById('dkSetOpenWeb').addEventListener('click', openWeb);
     document.getElementById('dkSetExt').addEventListener('click', openExternalPihole);
     syncSettingsForm();
@@ -611,6 +669,7 @@
           `<button type="button" class="dk-btn" id="dkBtnCfg">⚙</button>` +
         `</div>` +
       `</div>` +
+      `<div class="dk-upd-bar" id="dkUpdBar"><span id="dkUpdTxt">Nova versão disponível</span><button type="button" class="dk-btn amber" id="dkUpdNow">Atualizar</button></div>` +
       `<div class="dk-editbar" id="dkEditBar">` +
         `<span class="dk-seg"><button type="button" data-dk-pos="top">▲ Topo</button><button type="button" data-dk-pos="bottom">▼ Abaixo</button></span>` +
         `<span class="dk-seg"><button type="button" data-dk-sz="sm">P</button><button type="button" data-dk-sz="md">M</button><button type="button" data-dk-sz="lg">G</button></span>` +
@@ -662,6 +721,7 @@
     document.getElementById('dkBtnCfg').addEventListener('click', openPiholeSettings);
     document.getElementById('dkWebClose').addEventListener('click', closeWeb);
     document.getElementById('dkWebExt').addEventListener('click', openExternalPihole);
+    document.getElementById('dkUpdNow').addEventListener('click', triggerNativeUpdate);
 
     document.getElementById('dkEditBar').addEventListener('click', e => {
       const p = e.target.closest('[data-dk-pos]');
@@ -706,6 +766,7 @@
     render();
     pollStats();
     setInterval(pollStats, 4000);
+    setTimeout(() => checkDenkiaUpdate(false), 3000);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', mount);

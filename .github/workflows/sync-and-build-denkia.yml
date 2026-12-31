@@ -39,12 +39,26 @@ jobs:
           up_name=$(echo "$up_gradle" | grep -oP "versionName '\K[^']+")
           up_code=$(echo "$up_gradle" | grep -oP 'versionCode \K[0-9]+')
 
-          last_code=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.body' 2>/dev/null | grep -oP 'versionCode: \K[0-9]+' || echo "0")
-          last_code="${last_code:-0}"
+          last_body=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.body' 2>/dev/null || true)
+          last_up=$(echo "$last_body" | grep -oP 'upstreamVersionCode:\s*\K[0-9]+' || true)
+          if [ -z "$last_up" ]; then
+            raw_code=$(echo "$last_body" | grep -oP 'versionCode:\s*\K[0-9]+' || echo "0")
+            raw_code="${raw_code:-0}"
+            if [ "$raw_code" -ge 100000 ]; then
+              last_up=$((raw_code / 1000))
+            else
+              last_up="$raw_code"
+            fi
+          fi
+          last_code="${last_up:-0}"
+          denkia_code=$((up_code * 1000 + ${{ github.run_number }}))
+          denkia_name="${up_name}-denkia.${{ github.run_number }}"
 
           echo "up_name=$up_name" >> "$GITHUB_OUTPUT"
           echo "up_code=$up_code" >> "$GITHUB_OUTPUT"
           echo "last_code=$last_code" >> "$GITHUB_OUTPUT"
+          echo "denkia_code=$denkia_code" >> "$GITHUB_OUTPUT"
+          echo "denkia_name=$denkia_name" >> "$GITHUB_OUTPUT"
 
           if [ "$up_code" -gt "$last_code" ]; then
             echo "should_sync=true" >> "$GITHUB_OUTPUT"
@@ -68,6 +82,8 @@ jobs:
 
       - name: Apply DenkIA overlay
         if: steps.check.outputs.should_build == 'true'
+        env:
+          DENKIA_BUILD_NUM: ${{ github.run_number }}
         run: python3 denkia-overlay/apply_overlay.py
 
       - name: Optional custom keystore from secret
@@ -113,11 +129,12 @@ jobs:
         if: steps.check.outputs.should_build == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: denkia-v${{ steps.check.outputs.up_name }}-b${{ github.run_number }}
-          name: DenkIA ${{ steps.check.outputs.up_name }} (build ${{ github.run_number }})
+          tag_name: denkia-v${{ steps.check.outputs.denkia_name }}
+          name: DenkIA ${{ steps.check.outputs.denkia_name }}
           body: |
             DenkIA (fork de Tasmota Scan & Control com overlay Pi-hole ESP32-S3/C3)
             Base upstream: ${{ steps.check.outputs.up_name }}
-            versionCode: ${{ steps.check.outputs.up_code }}
+            versionCode: ${{ steps.check.outputs.denkia_code }}
+            upstreamVersionCode: ${{ steps.check.outputs.up_code }}
           files: DenkIA.apk
           make_latest: true
