@@ -51,6 +51,8 @@
     c3P2: false,
     tvOn: false,
     pcOn: false,
+    pcMac: '',
+    pcBcast: '255.255.255.255',
     lockUntil: 0
   };
   let toastTimer = null;
@@ -342,6 +344,7 @@
         const dk = devs.find(x => String(x.name || '').toUpperCase() === 'DENKIA') || devs[0];
         const tv = devs.find(x => String(x.name || '').toUpperCase() === 'TV_LG');
         state.pcOn = dk ? Boolean(st[(dk.ip || '').trim()]) : false;
+        if (dk && dk.mac) { state.pcMac = dk.mac; state.pcBcast = dk.bcast || '255.255.255.255'; }
         state.tvOn = tv ? Boolean(st[(tv.ip || '').trim()]) : false;
         render();
         return true;
@@ -425,8 +428,15 @@
   async function pcAct(cmd) {
     haptic();
     if (cmd === 'ON') {
-      try { await s3Api({ action: 'wol_send', name: 'DenkIA' }, 3000); toast('Wake-on-LAN enviado!'); }
-      catch (e) { mqttPub(`cmnd/${cfg.s3Topic}/PiHole`, 'wol DenkIA'); toast('WoL enviado via 5G MQTT'); }
+      if (state.pcMac) {
+        try {
+          const r = await s3Api({ action: 'wol_wake', mac: state.pcMac, bcast: state.pcBcast || '255.255.255.255' }, 3000);
+          toast((r && r.msg) || 'Wake-on-LAN enviado!');
+          return;
+        } catch (e) {}
+      }
+      const ok = mqttPub(`cmnd/${cfg.s3Topic}/PiHole`, 'wol DenkIA');
+      toast(ok ? 'WoL enviado via 5G MQTT' : 'ESP32-S3 offline (sem MAC carregado)');
     } else {
       try { await s3Api({ action: 'wol_shutdown', name: 'DenkIA', mode: 'OFF' }, 3000); toast('Desligando DenkIA...'); }
       catch (e) { mqttPub(`pc/${cfg.s3Topic}/DenkIA/power`, 'OFF'); toast('OFF enviado via 5G MQTT'); }

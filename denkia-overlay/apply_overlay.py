@@ -105,7 +105,11 @@ def main() -> int:
         if 'setRequestProperty("Connection", "close")' not in s and ua in s:
             s = s.replace(
                 ua,
-                ua + '\n            c.setRequestProperty("Connection", "close");\n            c.setRequestProperty("Accept-Encoding", "identity");',
+                ua + '\n            c.setRequestProperty("Connection", "close");\n            c.setRequestProperty("Accept-Encoding", "identity");\n'
+                '            if (url.startsWith("http://")) {\n'
+                '                String rh = hostOf(url);\n'
+                '                if (!rh.isEmpty()) c.setRequestProperty("Referer", "http://" + rh + "/");\n'
+                '            }',
                 1,
             )
         if "rawHttpGet(" not in s:
@@ -149,6 +153,7 @@ def main() -> int:
                 "            req.append(\"Host: \").append(hostHdr).append(\"\\r\\n\");\n"
                 "            req.append(\"User-Agent: TasmotaScanControl/\").append(BuildConfig.VERSION_NAME).append(\" (Android)\\r\\n\");\n"
                 "            req.append(\"Accept-Encoding: identity\\r\\n\");\n"
+                "            req.append(\"Referer: http://\").append(hostHdr).append(\"/\\r\\n\");\n"
                 "            if (auth != null) req.append(\"Authorization: \").append(auth).append(\"\\r\\n\");\n"
                 "            req.append(\"Connection: close\\r\\n\\r\\n\");\n"
                 "            java.io.OutputStream os = s.getOutputStream();\n"

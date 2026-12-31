@@ -105,6 +105,10 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Test patched Auth.java
+        if: steps.check.outputs.should_build == 'true'
+        run: python3 denkia-overlay/test_auth_java.py
+
       - name: Setup Gradle 8.7
         if: steps.check.outputs.should_build == 'true'
         uses: gradle/actions/setup-gradle@v4
