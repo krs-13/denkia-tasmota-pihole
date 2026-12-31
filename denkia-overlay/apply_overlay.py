@@ -85,11 +85,15 @@ def main() -> int:
         .replace(f"{OLD_PKG}.apk", f"{NEW_PKG}.apk")
     ))
 
-    # 5. Java constants (provider authority + broadcast actions)
+    # 5. Java constants (provider authority + broadcast actions + updater allowlist)
     for jf in JAVA_DIR.glob("*.java"):
         patch_file(jf, lambda s: (
             s.replace(f'"{OLD_PKG}.apk"', f'"{NEW_PKG}.apk"')
             .replace(f'"{OLD_PKG}.', f'"{NEW_PKG}.')
+            .replace(
+                "https://github.com/ldijkman/Tasmota-android-test/releases/download/",
+                f"https://github.com/{FORK_REPO}/releases/download/",
+            )
         ))
 
     # 6. Optional JS syntax check when node is available

@@ -440,7 +440,9 @@
       if (setCard && setCard.parentNode === main) main.insertBefore(root, setCard);
       else main.appendChild(root);
     } else {
-      main.insertBefore(root, main.firstChild);
+      const topTitle = main.querySelector('.apptitle');
+      if (topTitle && topTitle.parentNode === main) main.insertBefore(root, topTitle.nextSibling);
+      else main.insertBefore(root, main.firstChild);
     }
   }
 
