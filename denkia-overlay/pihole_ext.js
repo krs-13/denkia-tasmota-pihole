@@ -88,13 +88,35 @@
   function syncNativeAuth() {
     try {
       if (!window.Tasmota || !window.Tasmota.setAuth) return;
-      const pwInput = document.getElementById('pw');
-      const defPw = (pwInput && pwInput.value) ? pwInput.value : '';
       const map = {};
+      const defPw = localStorage.getItem('tas_pw') || (document.getElementById('pw') ? document.getElementById('pw').value : '') || '';
       if (defPw) map['*'] = defPw;
-      if (cfg.s3Pass) map[cfg.s3Ip] = cfg.s3Pass;
-      if (Object.keys(map).length) window.Tasmota.setAuth(JSON.stringify(map));
+      try {
+        const devs = JSON.parse(localStorage.getItem('tas_devs') || '[]');
+        if (Array.isArray(devs)) {
+          devs.forEach(d => {
+            if (d && d.pw && d.ip) {
+              const h = String(d.ip).replace(/^https?:\/\//i, '').split('/')[0].split(':')[0];
+              if (h) map[h] = d.pw;
+            }
+          });
+        }
+      } catch (e) {}
+      const s3p = cfg.s3Pass || defPw;
+      if (s3p && cfg.s3Ip) map[cfg.s3Ip] = s3p;
+      window.Tasmota.setAuth(JSON.stringify(map));
     } catch (e) {}
+  }
+
+  function hookSyncAuth() {
+    if (window.__dkAuthHooked || typeof window.syncAuth !== 'function') return;
+    const orig = window.syncAuth;
+    window.syncAuth = function () {
+      const res = orig.apply(this, arguments);
+      syncNativeAuth();
+      return res;
+    };
+    window.__dkAuthHooked = true;
   }
 
   function loadCfg() {
@@ -238,6 +260,7 @@
 
   /* ---- API ---- */
   async function s3Api(params, timeoutMs) {
+    if (cfg.s3Pass) syncNativeAuth();
     const qs = new URLSearchParams(params).toString();
     const t0 = performance.now();
     const txt = await nativeGet(`http://${cfg.s3Ip}/pihole?${qs}`, timeoutMs || 3500);
@@ -247,19 +270,38 @@
     return JSON.parse(txt);
   }
 
+  async function pollC3() {
+    try {
+      const txt = await nativeGet(`http://${cfg.c3Ip}/cm?cmnd=Power0`, 1800);
+      const j = JSON.parse(txt);
+      if (j && typeof j === 'object') {
+        state.c3Online = true;
+        if (Date.now() >= state.lockUntil) {
+          if ('POWER1' in j) state.c3P1 = (String(j.POWER1).toUpperCase() === 'ON');
+          if ('POWER2' in j) state.c3P2 = (String(j.POWER2).toUpperCase() === 'ON');
+          render();
+        }
+      }
+    } catch (e) {
+      state.c3Online = false;
+    }
+  }
+
   async function pollStats() {
     try {
       const d = await s3Api({ action: 'stats' }, 3500);
       if (d && d.ok) {
         if (Date.now() >= state.lockUntil) {
-          state.c3P1 = Boolean(d.c3_p1);
-          state.c3P2 = Boolean(d.c3_p2);
+          if (!state.c3Online) {
+            state.c3P1 = Boolean(d.c3_p1);
+            state.c3P2 = Boolean(d.c3_p2);
+          }
           state.active = Boolean(d.active);
         }
         state.total = Number(d.total || 0);
         state.blocked = Number(d.blocked || 0);
         state.domains = Number(d.domains_total || 0);
-        state.c3Online = Boolean(d.c3_online);
+        if (d.c3_online) state.c3Online = true;
         state.s3Temp = d.sys && d.sys.temp_c != null ? Number(d.sys.temp_c).toFixed(1) + '°C' : '';
         state.c3Temp = d.c3_sys && d.c3_sys.temp_c != null ? Number(d.c3_sys.temp_c).toFixed(1) + '°C' : '';
         const devs = d.wol_devices || [];
@@ -272,8 +314,11 @@
         return true;
       }
     } catch (e) {
-      state.lastErr = String((e && e.message) || e).slice(0, 60);
-      if (cfg.mqttHost) {
+      const em = String((e && e.message) || e);
+      state.lastErr = em.slice(0, 60);
+      if (/401|unauth/i.test(em)) {
+        state.mode = 'auth';
+      } else if (cfg.mqttHost) {
         ensureMqtt();
         state.mode = mqttReady ? 'mqtt' : 'off';
       } else {
@@ -291,14 +336,17 @@
     render();
     const lbl = idx === 1 ? 'Sanca' : 'Spot';
     try {
-      const txt = await nativeGet(`http://${cfg.c3Ip}/cm?cmnd=Power${idx}%20Toggle`, 1800);
+      const txt = await nativeGet(`http://${cfg.c3Ip}/cm?cmnd=Power${idx}%20Toggle`, 1500);
       const j = JSON.parse(txt);
       const k = 'POWER' + idx;
       if (j && j[k]) {
-        if (idx === 1) state.c3P1 = (j[k] === 'ON'); else state.c3P2 = (j[k] === 'ON');
+        if (idx === 1) state.c3P1 = (String(j[k]).toUpperCase() === 'ON');
+        else state.c3P2 = (String(j[k]).toUpperCase() === 'ON');
       }
+      state.c3Online = true;
       state.lockUntil = 0;
       render();
+      try { if (typeof window.refreshAllDevs === 'function') window.refreshAllDevs(); } catch (e) {}
       toast(`${lbl}: ${(idx === 1 ? state.c3P1 : state.c3P2) ? 'ON' : 'OFF'} (LAN)`);
       return;
     } catch (e) {}
@@ -308,6 +356,7 @@
         if (idx === 1) state.c3P1 = r2.on; else state.c3P2 = r2.on;
       }
       render();
+      try { if (typeof window.refreshAllDevs === 'function') window.refreshAllDevs(); } catch (e) {}
       toast((r2 && r2.msg) || `${lbl} alternado`);
       return;
     } catch (e) {}
@@ -555,7 +604,9 @@
 
     const badge = document.getElementById('dkBadge');
     badge.className = 'dk-badge ' + state.mode;
-    badge.textContent = state.mode === 'lan' ? `LAN • ${state.rttMs}ms` : (state.mode === 'mqtt' ? '5G MQTT' : 'Offline');
+    badge.textContent = state.mode === 'lan'
+      ? `LAN • ${state.rttMs}ms`
+      : (state.mode === 'mqtt' ? '5G MQTT' : (state.mode === 'auth' ? '🔑 Senha S3' : 'Offline'));
 
     const editBtn = document.getElementById('dkBtnEdit');
     if (editBtn) editBtn.classList.toggle('active', !!ui.editing);
@@ -654,6 +705,7 @@
 
   function mount() {
     hookBridgeCallback();
+    hookSyncAuth();
     syncNativeAuth();
 
     const wrap = document.createElement('section');
@@ -709,6 +761,7 @@
     mountMenuShortcut();
 
     document.getElementById('dkHead').addEventListener('click', e => {
+      if (e.target.closest('#dkBadge') && state.mode === 'auth') { openPiholeSettings(); return; }
       if (e.target.closest('button')) return;
       ui.collapsed = !ui.collapsed; saveUi(); render();
     });
@@ -764,7 +817,9 @@
     });
 
     render();
+    pollC3();
     pollStats();
+    setInterval(pollC3, 3000);
     setInterval(pollStats, 4000);
     setTimeout(() => checkDenkiaUpdate(false), 3000);
   }
