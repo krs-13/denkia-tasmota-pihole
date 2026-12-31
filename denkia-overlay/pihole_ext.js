@@ -348,7 +348,7 @@
       }
     } catch (e) {
       const em = String((e && e.message) || e);
-      state.lastErr = em.slice(0, 60);
+      state.lastErr = em.slice(0, 160);
       if (/401|unauth/i.test(em)) {
         state.mode = 'auth';
       } else if (cfg.mqttHost) {

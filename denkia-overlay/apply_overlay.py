@@ -96,6 +96,42 @@ def main() -> int:
             )
         ))
 
+    # 5b. Avoid stale OkHttp keep-alive socket errors against Tasmota ESP32
+    auth_java = JAVA_DIR / "Auth.java"
+    def patch_auth(s: str) -> str:
+        ua = 'c.setRequestProperty("User-Agent", "TasmotaScanControl/" + BuildConfig.VERSION_NAME + " (Android)");'
+        if 'setRequestProperty("Connection", "close")' not in s and ua in s:
+            s = s.replace(
+                ua,
+                ua + '\n            c.setRequestProperty("Connection", "close");\n            c.setRequestProperty("Accept-Encoding", "identity");',
+                1,
+            )
+        if "onceRetry(" not in s:
+            s = s.replace(
+                "String[] r = once(url, body, method, connectMs, readMs, known == null ? null : authHeader(known, method, url, pw, nextNc(host)), first);",
+                "String[] r = onceRetry(url, body, method, connectMs, readMs, known == null ? null : authHeader(known, method, url, pw, nextNc(host)), first);",
+                1,
+            )
+            s = s.replace(
+                "return once(url, body, method, connectMs, readMs, hdr, null);",
+                "return onceRetry(url, body, method, connectMs, readMs, hdr, null);",
+                1,
+            )
+            s = s.replace(
+                "private static String[] once(String url, String body, String method, int connectMs, int readMs, String auth, String[] out) throws Exception {",
+                "private static String[] onceRetry(String url, String body, String method, int connectMs, int readMs, String auth, String[] out) throws Exception {\n"
+                "        try { return once(url, body, method, connectMs, readMs, auth, out); }\n"
+                "        catch (java.io.IOException e) {\n"
+                "            try { Thread.sleep(150); } catch (InterruptedException ignored) { }\n"
+                "            return once(url, body, method, connectMs, readMs, auth, out);\n"
+                "        }\n"
+                "    }\n\n"
+                "    private static String[] once(String url, String body, String method, int connectMs, int readMs, String auth, String[] out) throws Exception {",
+                1,
+            )
+        return s
+    patch_file(auth_java, patch_auth)
+
     # 6. Optional JS syntax check when node is available
     if shutil.which("node"):
         subprocess.run(
