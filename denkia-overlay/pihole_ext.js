@@ -191,6 +191,37 @@
       .catch(e => { clearTimeout(tid); throw e; });
   }
 
+  function nativePost(url, jsonBody, timeoutMs) {
+    const ms = timeoutMs || 3500;
+    if (window.Tasmota && typeof window.Tasmota.post === 'function') {
+      hookBridgeCallback();
+      return new Promise((resolve, reject) => {
+        const id = 'dk_' + (++dkCbSeq);
+        const tid = setTimeout(() => {
+          if (dkCbs[id]) { delete dkCbs[id]; reject(new Error('timeout')); }
+        }, ms);
+        dkCbs[id] = { resolve, reject, tid };
+        try { window.Tasmota.post(url, jsonBody, id); }
+        catch (e) { clearTimeout(tid); delete dkCbs[id]; reject(e); }
+      });
+    }
+    const ctrl = new AbortController();
+    const tid = setTimeout(() => ctrl.abort(), ms);
+    return fetch(url, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, authHdr()),
+      body: jsonBody,
+      signal: ctrl.signal
+    })
+      .then(res => {
+        clearTimeout(tid);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.text();
+      })
+      .catch(e => { clearTimeout(tid); throw e; });
+  }
+
   /* ---- Minimal MQTT 3.1.1 over WSS (5G / away-from-home fallback) ---- */
   function encStr(s) {
     const b = new TextEncoder().encode(s);
@@ -261,9 +292,8 @@
   /* ---- API ---- */
   async function s3Api(params, timeoutMs) {
     if (cfg.s3Pass) syncNativeAuth();
-    const qs = new URLSearchParams(params).toString();
     const t0 = performance.now();
-    const txt = await nativeGet(`http://${cfg.s3Ip}/pihole?${qs}`, timeoutMs || 3500);
+    const txt = await nativePost(`http://${cfg.s3Ip}/pihole/api`, JSON.stringify(params || {}), timeoutMs || 3500);
     state.rttMs = Math.round(performance.now() - t0);
     state.mode = 'lan';
     state.lastErr = '';
