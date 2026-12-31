@@ -1,0 +1,57 @@
+name: Deploy web demo
+
+# Publishes the website to GitHub Pages:
+#   /        front page (site/)
+#   /demo/   the app's own index.html (from the plafond-led-app folder), with demo/demo-bridge.js standing in for the Android bridge
+#   /*.mp4   the videos (these addresses are linked from the app, so they stay at the root)
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'plafond-led-app/app/src/main/assets/**'
+      - 'demo/**'
+      - 'site/**'
+      - '.github/workflows/pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build demo site
+        run: |
+          mkdir -p _site/demo
+          cp -r site/. _site/
+          cp demo/demo-bridge.js _site/demo/
+          cp demo/thermostat.html demo/chart.html demo/schedules.html demo/live.html _site/demo/
+          cp plafond-led-app/app/src/main/assets/thermostat-script.js _site/demo/
+          cp demo/shelly-tasmota-house-server-autostart.mp4 demo/shelly-tasmota-find-house-server.mp4 demo/shelly-tasmota-rules.mp4 demo/shelly-tasmota-scenes-moods.mp4 demo/shelly-tasmota-tapo.mp4 demo/shelly-tasmota-lsc-action.mp4 demo/shelly-tasmota-first-start.mp4 demo/shelly-tasmota-baby-camera.mp4 demo/shelly-tasmota-camera-stream.mp4 demo/shelly-tasmota-esp32-camera.mp4 demo/shelly-tasmota-openbeken-schedules.mp4 demo/shelly-tasmota-house-log.mp4 demo/shelly-tasmota-ikea-buttons.mp4 demo/shelly-tasmota-new-13-december.mp4 demo/shelly-tasmota-ikea.mp4 demo/shelly-tasmota-new-12-december.mp4 demo/shelly-tasmota-copy-from-phone.mp4 demo/shelly-tasmota-find-new-devices.mp4 demo/shelly-tasmota-network-scan.mp4 demo/shelly-tasmota-philips-hue.mp4 demo/shelly-tasmota-thermostat-rules.mp4 demo/shelly-tasmota-house-server-on-phone.mp4 demo/shelly-tasmota-group-chips.mp4 demo/shelly-tasmota-power-lines.mp4 demo/shelly-tasmota-iphone-ipad-explained.mp4 demo/shelly-tasmota-iphone-ipad-tested.mp4 demo/shelly-tasmota-iphone-ipad.mp4 demo/shelly-tasmota-pc-version.mp4 demo/shelly-tasmota-full-tour.mp4 demo/tasmota-demo.mp4 demo/tasmota-demo-poster.jpg demo/tasmota-add-device.mp4 demo/tasmota-timers.mp4 demo/tasmota-icons.mp4 demo/tasmota-tailscale.mp4 demo/tasmota-scenes.mp4 demo/tasmota-wall-panel.mp4 demo/tasmota-groups.mp4 demo/tasmota-install.mp4 demo/tasmota-arrange-scenes.mp4 demo/tasmota-auto-off.mp4 demo/shelly-how-to.mp4 demo/shelly-device-card.mp4 demo/shelly-toilet-fan.mp4 demo/shelly-1-gen3-button.mp4 demo/shelly-christmas-tree.mp4 demo/shelly-thermostat-idea.mp4 demo/shelly-addon-ds18b20.mp4 demo/shelly-thermostat-26-7.mp4 demo/shelly-thermostat-heat-cool.mp4 demo/shelly-temperature-history.mp4 demo/chart-setup-on-a-pc.mp4 _site/   # demo video, plays straight from the site
+          # Load the fake bridge before the page's own script.
+          # The ?v=<commit> tag makes browsers fetch the new script after every update (no stale cache).
+          sed "0,/<script>/s//<script src=\"demo-bridge.js?v=${GITHUB_SHA::7}\"><\/script>\n<script>/" \
+            plafond-led-app/app/src/main/assets/index.html > _site/demo/index.html
+          grep -q 'demo-bridge.js' _site/demo/index.html
+          # The app page has no icon of its own: give the demo the website's lamp icon (no favicon.ico 404)
+          sed -i '0,/<\/head>/s##<link rel="icon" href="../favicon.svg" type="image/svg+xml">\n</head>#' _site/demo/index.html
+          test -f _site/index.html
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4

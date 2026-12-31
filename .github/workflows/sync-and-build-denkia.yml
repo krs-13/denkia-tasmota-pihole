@@ -1,0 +1,123 @@
+name: Sync Upstream & Build DenkIA APK
+
+on:
+  schedule:
+    - cron: '30 4 * * *'
+  push:
+    branches: [main]
+    paths:
+      - 'denkia-overlay/**'
+      - '.github/workflows/sync-and-build-denkia.yml'
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: 'Forçar build mesmo se não houver nova versão no upstream'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout DenkIA
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream & check versionCode
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git remote add upstream https://github.com/ldijkman/Tasmota-android-test.git || git remote set-url upstream https://github.com/ldijkman/Tasmota-android-test.git
+          git fetch upstream main --depth=1
+
+          up_gradle=$(git show upstream/main:plafond-led-app/app/build.gradle)
+          up_name=$(echo "$up_gradle" | grep -oP "versionName '\K[^']+")
+          up_code=$(echo "$up_gradle" | grep -oP 'versionCode \K[0-9]+')
+
+          last_code=$(gh api "repos/${{ github.repository }}/releases/latest" --jq '.body' 2>/dev/null | grep -oP 'versionCode: \K[0-9]+' || echo "0")
+          last_code="${last_code:-0}"
+
+          echo "up_name=$up_name" >> "$GITHUB_OUTPUT"
+          echo "up_code=$up_code" >> "$GITHUB_OUTPUT"
+          echo "last_code=$last_code" >> "$GITHUB_OUTPUT"
+
+          if [ "$up_code" -gt "$last_code" ]; then
+            echo "should_sync=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_sync=false" >> "$GITHUB_OUTPUT"
+          fi
+
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$up_code" -le "$last_code" ]; then
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream versionCode $up_code <= last release $last_code. Mantendo como está."
+          else
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "Building DenkIA (upstream $up_name / versionCode $up_code, last release: $last_code)"
+          fi
+
+      - name: Sync plafond-led-app from upstream (only when newer)
+        if: steps.check.outputs.should_sync == 'true'
+        run: |
+          git checkout upstream/main -- plafond-led-app
+          git status --short
+
+      - name: Apply DenkIA overlay
+        if: steps.check.outputs.should_build == 'true'
+        run: python3 denkia-overlay/apply_overlay.py
+
+      - name: Optional custom keystore from secret
+        if: steps.check.outputs.should_build == 'true'
+        env:
+          DENKIA_KEYSTORE_B64: ${{ secrets.DENKIA_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$DENKIA_KEYSTORE_B64" ]; then
+            echo "$DENKIA_KEYSTORE_B64" | base64 -d > plafond-led-app/app/release.keystore
+            echo "Custom DenkIA keystore applied."
+          else
+            echo "DENKIA_KEYSTORE_B64 not set; using default signingConfigs.fixed keystore."
+          fi
+
+      - name: Setup Java 17
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle 8.7
+        if: steps.check.outputs.should_build == 'true'
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build DenkIA APK
+        if: steps.check.outputs.should_build == 'true'
+        working-directory: plafond-led-app
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../DenkIA.apk
+
+      - name: Upload Artifact
+        if: steps.check.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: DenkIA-apk
+          path: DenkIA.apk
+
+      - name: Publish GitHub Release
+        if: steps.check.outputs.should_build == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: denkia-v${{ steps.check.outputs.up_name }}-b${{ github.run_number }}
+          name: DenkIA ${{ steps.check.outputs.up_name }} (build ${{ github.run_number }})
+          body: |
+            DenkIA (fork de Tasmota Scan & Control com overlay Pi-hole ESP32-S3/C3)
+            Base upstream: ${{ steps.check.outputs.up_name }}
+            versionCode: ${{ steps.check.outputs.up_code }}
+          files: DenkIA.apk
+          make_latest: true
