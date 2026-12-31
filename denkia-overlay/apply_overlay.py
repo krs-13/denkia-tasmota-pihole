@@ -96,7 +96,9 @@ def main() -> int:
             )
         ))
 
-    # 5b. Avoid stale OkHttp keep-alive socket errors against Tasmota ESP32
+    # 5b. Avoid stale OkHttp keep-alive socket errors against Tasmota ESP32:
+    #     - Preemptive Basic Auth for /pihole/ (no 401 roundtrip)
+    #     - Raw java.net.Socket HTTP/1.1 GET fallback when OkHttp throws IOException
     auth_java = JAVA_DIR / "Auth.java"
     def patch_auth(s: str) -> str:
         ua = 'c.setRequestProperty("User-Agent", "TasmotaScanControl/" + BuildConfig.VERSION_NAME + " (Android)");'
@@ -106,10 +108,12 @@ def main() -> int:
                 ua + '\n            c.setRequestProperty("Connection", "close");\n            c.setRequestProperty("Accept-Encoding", "identity");',
                 1,
             )
-        if "onceRetry(" not in s:
+        if "rawHttpGet(" not in s:
             s = s.replace(
                 "String[] r = once(url, body, method, connectMs, readMs, known == null ? null : authHeader(known, method, url, pw, nextNc(host)), first);",
-                "String[] r = onceRetry(url, body, method, connectMs, readMs, known == null ? null : authHeader(known, method, url, pw, nextNc(host)), first);",
+                "String firstAuth = known != null ? authHeader(known, method, url, pw, nextNc(host))\n"
+                "                : (hasPw && url.contains(\"/pihole/\") ? authHeader(\"Basic\", method, url, pw, 0) : null);\n"
+                "        String[] r = onceRetry(url, body, method, connectMs, readMs, firstAuth, first);",
                 1,
             )
             s = s.replace(
@@ -122,9 +126,99 @@ def main() -> int:
                 "private static String[] onceRetry(String url, String body, String method, int connectMs, int readMs, String auth, String[] out) throws Exception {\n"
                 "        try { return once(url, body, method, connectMs, readMs, auth, out); }\n"
                 "        catch (java.io.IOException e) {\n"
+                "            if (\"GET\".equals(method) && url.startsWith(\"http://\")) {\n"
+                "                return rawHttpGet(url, connectMs, readMs, auth, out);\n"
+                "            }\n"
                 "            try { Thread.sleep(150); } catch (InterruptedException ignored) { }\n"
                 "            return once(url, body, method, connectMs, readMs, auth, out);\n"
                 "        }\n"
+                "    }\n\n"
+                "    private static String[] rawHttpGet(String url, int connectMs, int readMs, String auth, String[] out) throws Exception {\n"
+                "        URL u = new URL(url);\n"
+                "        String host = u.getHost();\n"
+                "        int port = u.getPort() > 0 ? u.getPort() : 80;\n"
+                "        String path = u.getFile();\n"
+                "        if (path == null || path.isEmpty()) path = \"/\";\n"
+                "        String hostHdr = port == 80 ? host : (host + \":\" + port);\n"
+                "        java.net.Socket s = new java.net.Socket();\n"
+                "        try {\n"
+                "            s.connect(new java.net.InetSocketAddress(host, port), connectMs);\n"
+                "            s.setSoTimeout(readMs);\n"
+                "            StringBuilder req = new StringBuilder();\n"
+                "            req.append(\"GET \").append(path).append(\" HTTP/1.1\\r\\n\");\n"
+                "            req.append(\"Host: \").append(hostHdr).append(\"\\r\\n\");\n"
+                "            req.append(\"User-Agent: TasmotaScanControl/\").append(BuildConfig.VERSION_NAME).append(\" (Android)\\r\\n\");\n"
+                "            req.append(\"Accept-Encoding: identity\\r\\n\");\n"
+                "            if (auth != null) req.append(\"Authorization: \").append(auth).append(\"\\r\\n\");\n"
+                "            req.append(\"Connection: close\\r\\n\\r\\n\");\n"
+                "            java.io.OutputStream os = s.getOutputStream();\n"
+                "            os.write(req.toString().getBytes(\"ISO-8859-1\"));\n"
+                "            os.flush();\n"
+                "            InputStream in = s.getInputStream();\n"
+                "            ByteArrayOutputStream rawBuf = new ByteArrayOutputStream();\n"
+                "            byte[] buf = new byte[4096];\n"
+                "            int n;\n"
+                "            while ((n = in.read(buf)) >= 0) {\n"
+                "                if (n > 0) rawBuf.write(buf, 0, n);\n"
+                "            }\n"
+                "            byte[] raw = rawBuf.toByteArray();\n"
+                "            if (raw.length == 0) {\n"
+                "                throw new java.io.IOException(\"ESP32 closed connection with 0 bytes\");\n"
+                "            }\n"
+                "            int sep = -1;\n"
+                "            for (int i = 0; i + 3 < raw.length; i++) {\n"
+                "                if (raw[i] == '\\r' && raw[i + 1] == '\\n' && raw[i + 2] == '\\r' && raw[i + 3] == '\\n') {\n"
+                "                    sep = i;\n"
+                "                    break;\n"
+                "                }\n"
+                "            }\n"
+                "            if (sep < 0) {\n"
+                "                throw new java.io.IOException(\"Invalid HTTP response (\" + raw.length + \" bytes)\");\n"
+                "            }\n"
+                "            String hdrBlock = new String(raw, 0, sep, \"ISO-8859-1\");\n"
+                "            byte[] bodyBytes = java.util.Arrays.copyOfRange(raw, sep + 4, raw.length);\n"
+                "            String[] lines = hdrBlock.split(\"\\r\\n\");\n"
+                "            String[] sp = lines[0].trim().split(\"\\\\s+\");\n"
+                "            String code = sp.length >= 2 ? sp[1] : \"500\";\n"
+                "            boolean chunked = false;\n"
+                "            for (int i = 1; i < lines.length; i++) {\n"
+                "                String ln = lines[i];\n"
+                "                if (out != null && ln.regionMatches(true, 0, \"www-authenticate:\", 0, 17)) {\n"
+                "                    out[2] = ln.substring(17).trim();\n"
+                "                } else if (ln.regionMatches(true, 0, \"transfer-encoding:\", 0, 18)\n"
+                "                        && ln.toLowerCase(Locale.ROOT).contains(\"chunked\")) {\n"
+                "                    chunked = true;\n"
+                "                }\n"
+                "            }\n"
+                "            if (chunked) bodyBytes = unchunk(bodyBytes);\n"
+                "            return new String[]{code, new String(bodyBytes, \"UTF-8\")};\n"
+                "        } finally {\n"
+                "            try { s.close(); } catch (Exception ignored) { }\n"
+                "        }\n"
+                "    }\n\n"
+                "    private static byte[] unchunk(byte[] data) {\n"
+                "        ByteArrayOutputStream res = new ByteArrayOutputStream();\n"
+                "        int pos = 0;\n"
+                "        while (pos < data.length) {\n"
+                "            int end = -1;\n"
+                "            for (int i = pos; i + 1 < data.length; i++) {\n"
+                "                if (data[i] == '\\r' && data[i + 1] == '\\n') { end = i; break; }\n"
+                "            }\n"
+                "            if (end < 0) break;\n"
+                "            String szLine;\n"
+                "            try { szLine = new String(data, pos, end - pos, \"ISO-8859-1\").trim(); }\n"
+                "            catch (Exception e) { break; }\n"
+                "            int semi = szLine.indexOf(';');\n"
+                "            if (semi >= 0) szLine = szLine.substring(0, semi).trim();\n"
+                "            int sz;\n"
+                "            try { sz = Integer.parseInt(szLine, 16); } catch (Exception e) { break; }\n"
+                "            if (sz <= 0) break;\n"
+                "            pos = end + 2;\n"
+                "            int take = Math.min(sz, data.length - pos);\n"
+                "            if (take > 0) res.write(data, pos, take);\n"
+                "            pos += sz + 2;\n"
+                "        }\n"
+                "        return res.toByteArray();\n"
                 "    }\n\n"
                 "    private static String[] once(String url, String body, String method, int connectMs, int readMs, String auth, String[] out) throws Exception {",
                 1,
