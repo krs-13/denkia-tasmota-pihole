@@ -1,11 +1,13 @@
-/* DenkIA Overlay — Dual Transport (Fast LAN HTTP + 5G EMQX WSS MQTT Fallback)
+/* DenkIA Overlay — Dual Transport (Native Android Bridge + 5G EMQX WSS MQTT)
  * Zero credentials are stored in source code. User configures them strictly on-device in localStorage.
  */
 (function () {
   'use strict';
 
   const CFG_KEY = 'denkia_pihole_cfg_v1';
-  const UI_KEY = 'denkia_pihole_ui_v1';
+  const UI_KEY = 'denkia_pihole_ui_v2';
+  const DEFAULT_ORDER = ['sanca', 'spot', 'pihole', 'media'];
+  const CARD_LABELS = { sanca: 'Sanca', spot: 'Spot', pihole: 'Pi-hole DNS', media: 'DenkIA & TV LG' };
 
   const DEFAULT_CFG = {
     s3Ip: '192.168.3.28',
@@ -20,12 +22,24 @@
     s3Topic: 'tasmota_8A8594',
     c3Topic: 'tasmota_E2F028'
   };
+  const DEFAULT_UI = {
+    enabled: true,
+    collapsed: false,
+    editing: false,
+    pos: 'top',     // 'top' | 'bottom'
+    size: 'md',     // 'sm' | 'md' | 'lg'
+    cols: 1,        // 1 | 2
+    showKpis: true,
+    order: DEFAULT_ORDER.slice(),
+    hidden: []
+  };
 
   let cfg = loadCfg();
   let ui = loadUi();
   let state = {
     mode: 'off', // 'lan' | 'mqtt' | 'off'
     rttMs: 0,
+    lastErr: '',
     active: true,
     total: 0,
     blocked: 0,
@@ -37,8 +51,6 @@
     c3P2: false,
     tvOn: false,
     pcOn: false,
-    presEn: true,
-    presState: 'unknown',
     lockUntil: 0
   };
   let toastTimer = null;
@@ -46,25 +58,81 @@
   let mqttReady = false;
   let mqttPingTimer = null;
 
+  /* ---- Intercept native window.__tasCb for dk_ callbacks ---- */
+  const dkCbs = {};
+  let dkCbSeq = 0;
+  function hookBridgeCallback() {
+    if (window.__dkCbHooked) return;
+    const orig = window.__tasCb;
+    window.__tasCb = function (id, ok, b64) {
+      if (typeof id === 'string' && id.indexOf('dk_') === 0) {
+        const entry = dkCbs[id];
+        if (!entry) return;
+        delete dkCbs[id];
+        clearTimeout(entry.tid);
+        let txt = '';
+        try {
+          txt = new TextDecoder().decode(Uint8Array.from(atob(b64), c => c.charCodeAt(0)));
+        } catch (e) {
+          txt = String(b64 || '');
+        }
+        if (ok) entry.resolve(txt);
+        else entry.reject(new Error(txt || 'bridge_error'));
+        return;
+      }
+      if (typeof orig === 'function') return orig.apply(this, arguments);
+    };
+    window.__dkCbHooked = true;
+  }
+
+  function syncNativeAuth() {
+    try {
+      if (!window.Tasmota || !window.Tasmota.setAuth) return;
+      const pwInput = document.getElementById('pw');
+      const defPw = (pwInput && pwInput.value) ? pwInput.value : '';
+      const map = {};
+      if (defPw) map['*'] = defPw;
+      if (cfg.s3Pass) map[cfg.s3Ip] = cfg.s3Pass;
+      if (Object.keys(map).length) window.Tasmota.setAuth(JSON.stringify(map));
+    } catch (e) {}
+  }
+
   function loadCfg() {
     try { return Object.assign({}, DEFAULT_CFG, JSON.parse(localStorage.getItem(CFG_KEY) || '{}')); }
     catch (e) { return Object.assign({}, DEFAULT_CFG); }
   }
   function saveCfg() { try { localStorage.setItem(CFG_KEY, JSON.stringify(cfg)); } catch (e) {} }
   function loadUi() {
-    try { return Object.assign({ collapsed: false }, JSON.parse(localStorage.getItem(UI_KEY) || '{}')); }
-    catch (e) { return { collapsed: false }; }
+    try {
+      const raw = JSON.parse(localStorage.getItem(UI_KEY) || '{}');
+      const out = Object.assign({}, DEFAULT_UI, raw);
+      if (!['top', 'bottom'].includes(out.pos)) out.pos = 'top';
+      if (!['sm', 'md', 'lg'].includes(out.size)) out.size = 'md';
+      out.cols = (Number(out.cols) === 2) ? 2 : 1;
+      out.enabled = out.enabled !== false;
+      out.showKpis = out.showKpis !== false;
+      out.editing = false;
+      out.order = Array.isArray(raw.order) ? raw.order.filter(id => DEFAULT_ORDER.includes(id)) : DEFAULT_ORDER.slice();
+      out.hidden = Array.isArray(raw.hidden) ? raw.hidden.filter(id => DEFAULT_ORDER.includes(id)) : [];
+      DEFAULT_ORDER.forEach(id => {
+        if (!out.order.includes(id) && !out.hidden.includes(id)) out.order.push(id);
+      });
+      return out;
+    } catch (e) { return Object.assign({}, DEFAULT_UI, { order: DEFAULT_ORDER.slice(), hidden: [] }); }
   }
-  function saveUi() { try { localStorage.setItem(UI_KEY, JSON.stringify(ui)); } catch (e) {} }
+  function saveUi() {
+    const cp = Object.assign({}, ui, { editing: false });
+    try { localStorage.setItem(UI_KEY, JSON.stringify(cp)); } catch (e) {}
+  }
 
   function haptic() { try { if (navigator.vibrate) navigator.vibrate(12); } catch (e) {} }
   function toast(msg) {
-    let el = document.getElementById('dkToast');
+    const el = document.getElementById('dkToast');
     if (!el) return;
     el.textContent = msg;
     el.classList.add('show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2300);
   }
   function fmtK(n) {
     n = Number(n || 0);
@@ -75,16 +143,33 @@
     try { return { Authorization: 'Basic ' + btoa((cfg.s3User || 'admin') + ':' + cfg.s3Pass) }; }
     catch (e) { return {}; }
   }
-  async function fetchTimeout(url, opts, ms) {
+
+  function nativeGet(url, timeoutMs) {
+    const ms = timeoutMs || 3500;
+    if (window.Tasmota && typeof window.Tasmota.get === 'function') {
+      hookBridgeCallback();
+      return new Promise((resolve, reject) => {
+        const id = 'dk_' + (++dkCbSeq);
+        const tid = setTimeout(() => {
+          if (dkCbs[id]) { delete dkCbs[id]; reject(new Error('timeout')); }
+        }, ms);
+        dkCbs[id] = { resolve, reject, tid };
+        try { window.Tasmota.get(url, id); }
+        catch (e) { clearTimeout(tid); delete dkCbs[id]; reject(e); }
+      });
+    }
     const ctrl = new AbortController();
-    const tid = setTimeout(() => ctrl.abort(), ms || 1400);
-    try {
-      const res = await fetch(url, Object.assign({ cache: 'no-store' }, opts || {}, { signal: ctrl.signal }));
-      return res;
-    } finally { clearTimeout(tid); }
+    const tid = setTimeout(() => ctrl.abort(), ms);
+    return fetch(url, { cache: 'no-store', headers: authHdr(), signal: ctrl.signal })
+      .then(res => {
+        clearTimeout(tid);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        return res.text();
+      })
+      .catch(e => { clearTimeout(tid); throw e; });
   }
 
-  /* ---- Minimal MQTT 3.1.1 over WSS (for 5G / away-from-home fallback) ---- */
+  /* ---- Minimal MQTT 3.1.1 over WSS (5G / away-from-home fallback) ---- */
   function encStr(s) {
     const b = new TextEncoder().encode(s);
     const out = new Uint8Array(2 + b.length);
@@ -146,27 +231,25 @@
   }
   function mqttPub(topic, payload) {
     if (!ensureMqtt() || !mqttWs || mqttWs.readyState !== 1) return false;
-    const tb = encStr(topic);
-    const pb = new TextEncoder().encode(payload);
-    const body = concatU8([tb, pb]);
+    const body = concatU8([encStr(topic), new TextEncoder().encode(payload)]);
     mqttWs.send(concatU8([new Uint8Array([0x30]), encRemLen(body.length), body]));
     return true;
   }
 
-  /* ---- API helpers ---- */
-  async function s3Api(params) {
+  /* ---- API ---- */
+  async function s3Api(params, timeoutMs) {
     const qs = new URLSearchParams(params).toString();
     const t0 = performance.now();
-    const res = await fetchTimeout(`http://${cfg.s3Ip}/pihole?${qs}`, { headers: authHdr() }, 1500);
-    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const txt = await nativeGet(`http://${cfg.s3Ip}/pihole?${qs}`, timeoutMs || 3500);
     state.rttMs = Math.round(performance.now() - t0);
     state.mode = 'lan';
-    return res.json();
+    state.lastErr = '';
+    return JSON.parse(txt);
   }
 
   async function pollStats() {
     try {
-      const d = await s3Api({ action: 'stats' });
+      const d = await s3Api({ action: 'stats' }, 3500);
       if (d && d.ok) {
         if (Date.now() >= state.lockUntil) {
           state.c3P1 = Boolean(d.c3_p1);
@@ -179,8 +262,6 @@
         state.c3Online = Boolean(d.c3_online);
         state.s3Temp = d.sys && d.sys.temp_c != null ? Number(d.sys.temp_c).toFixed(1) + '°C' : '';
         state.c3Temp = d.c3_sys && d.c3_sys.temp_c != null ? Number(d.c3_sys.temp_c).toFixed(1) + '°C' : '';
-        state.presEn = !(d.cfg && d.cfg.pres_enabled === false);
-        state.presState = d.pres_state || 'unknown';
         const devs = d.wol_devices || [];
         const st = d.wol_status || {};
         const dk = devs.find(x => String(x.name || '').toUpperCase() === 'DENKIA') || devs[0];
@@ -188,9 +269,10 @@
         state.pcOn = dk ? Boolean(st[(dk.ip || '').trim()]) : false;
         state.tvOn = tv ? Boolean(st[(tv.ip || '').trim()]) : false;
         render();
-        return;
+        return true;
       }
     } catch (e) {
+      state.lastErr = String((e && e.message) || e).slice(0, 60);
       if (cfg.mqttHost) {
         ensureMqtt();
         state.mode = mqttReady ? 'mqtt' : 'off';
@@ -199,6 +281,7 @@
       }
       render();
     }
+    return false;
   }
 
   async function toggleRelay(idx) {
@@ -208,33 +291,28 @@
     render();
     const lbl = idx === 1 ? 'Sanca' : 'Spot';
     try {
-      const r = await fetchTimeout(`http://${cfg.c3Ip}/cm?cmnd=Power${idx}%20Toggle`, {}, 1100);
-      if (r.ok) {
-        const j = await r.json();
-        const k = 'POWER' + idx;
-        if (j && j[k]) {
-          if (idx === 1) state.c3P1 = (j[k] === 'ON'); else state.c3P2 = (j[k] === 'ON');
-        }
-        state.lockUntil = 0;
-        render();
-        toast(`${lbl}: ${(idx === 1 ? state.c3P1 : state.c3P2) ? 'ON' : 'OFF'} (LAN)`);
-        return;
+      const txt = await nativeGet(`http://${cfg.c3Ip}/cm?cmnd=Power${idx}%20Toggle`, 1800);
+      const j = JSON.parse(txt);
+      const k = 'POWER' + idx;
+      if (j && j[k]) {
+        if (idx === 1) state.c3P1 = (j[k] === 'ON'); else state.c3P2 = (j[k] === 'ON');
       }
+      state.lockUntil = 0;
+      render();
+      toast(`${lbl}: ${(idx === 1 ? state.c3P1 : state.c3P2) ? 'ON' : 'OFF'} (LAN)`);
+      return;
     } catch (e) {}
     try {
-      const r2 = await s3Api({ action: 'device_cmd', target: 'c3', cmd: 'p' + idx });
+      const r2 = await s3Api({ action: 'device_cmd', target: 'c3', cmd: 'p' + idx }, 2500);
       if (r2 && typeof r2.on === 'boolean') {
         if (idx === 1) state.c3P1 = r2.on; else state.c3P2 = r2.on;
       }
-      toast((r2 && r2.msg) || `${lbl} alternado`);
       render();
+      toast((r2 && r2.msg) || `${lbl} alternado`);
       return;
     } catch (e) {}
-    if (mqttPub(`cmnd/${cfg.c3Topic}/POWER${idx}`, 'TOGGLE')) {
-      toast(`${lbl}: enviado via 5G MQTT`);
-    } else {
-      toast(`${lbl}: offline (configure EMQX para 5G)`);
-    }
+    if (mqttPub(`cmnd/${cfg.c3Topic}/POWER${idx}`, 'TOGGLE')) toast(`${lbl}: enviado via 5G MQTT`);
+    else toast(`${lbl}: offline (verifique Settings › Pi-hole)`);
   }
 
   async function togglePihole(pauseMin) {
@@ -243,7 +321,7 @@
     state.lockUntil = Date.now() + 1400;
     render();
     try {
-      await s3Api(pauseMin ? { action: 'toggle', pause: String(pauseMin) } : { action: 'toggle' });
+      await s3Api(pauseMin ? { action: 'toggle', pause: String(pauseMin) } : { action: 'toggle' }, 3000);
       toast(pauseMin ? `Pi-hole pausado (${pauseMin}m)` : (state.active ? 'Pi-hole ATIVO' : 'Pi-hole DESATIVADO'));
     } catch (e) {
       const ok = mqttPub(`cmnd/${cfg.s3Topic}/PiHole`, pauseMin ? `pause ${pauseMin}` : 'toggle');
@@ -254,7 +332,7 @@
   async function tvAct(cmd) {
     haptic();
     try {
-      const r = await s3Api({ action: 'tv_cmd', cmd });
+      const r = await s3Api({ action: 'tv_cmd', cmd }, 3000);
       toast((r && r.msg) || ('TV_LG: ' + cmd));
     } catch (e) {
       const ok = mqttPub(`pc/${cfg.s3Topic}/TV_LG/power`, cmd);
@@ -265,115 +343,348 @@
   async function pcAct(cmd) {
     haptic();
     if (cmd === 'ON') {
-      try { await s3Api({ action: 'wol_send', name: 'DenkIA' }); toast('Wake-on-LAN enviado!'); }
+      try { await s3Api({ action: 'wol_send', name: 'DenkIA' }, 3000); toast('Wake-on-LAN enviado!'); }
       catch (e) { mqttPub(`cmnd/${cfg.s3Topic}/PiHole`, 'wol DenkIA'); toast('WoL enviado via 5G MQTT'); }
     } else {
-      try { await s3Api({ action: 'wol_shutdown', name: 'DenkIA', mode: 'OFF' }); toast('Desligando DenkIA...'); }
+      try { await s3Api({ action: 'wol_shutdown', name: 'DenkIA', mode: 'OFF' }, 3000); toast('Desligando DenkIA...'); }
       catch (e) { mqttPub(`pc/${cfg.s3Topic}/DenkIA/power`, 'OFF'); toast('OFF enviado via 5G MQTT'); }
     }
   }
 
+  /* ---- Module positioning & customization ---- */
+  function placeModule() {
+    const root = document.getElementById('dkRoot');
+    const main = document.querySelector('main') || document.body;
+    if (!root || !main) return;
+    if (ui.pos === 'bottom') {
+      const setCard = document.getElementById('settingsCard');
+      if (setCard && setCard.parentNode === main) main.insertBefore(root, setCard);
+      else main.appendChild(root);
+    } else {
+      main.insertBefore(root, main.firstChild);
+    }
+  }
+
+  function moveCard(cid, dir) {
+    const i = ui.order.indexOf(cid);
+    const ni = i + dir;
+    if (i < 0 || ni < 0 || ni >= ui.order.length) return;
+    const t = ui.order[i]; ui.order[i] = ui.order[ni]; ui.order[ni] = t;
+    saveUi(); render();
+  }
+  function hideCard(cid) {
+    ui.order = ui.order.filter(x => x !== cid);
+    if (!ui.hidden.includes(cid)) ui.hidden.push(cid);
+    saveUi(); render();
+  }
+  function restoreCard(cid) {
+    ui.hidden = ui.hidden.filter(x => x !== cid);
+    if (!ui.order.includes(cid)) ui.order.push(cid);
+    saveUi(); render();
+  }
+  function resetLayout() {
+    ui.pos = 'top'; ui.size = 'md'; ui.cols = 1; ui.showKpis = true;
+    ui.order = DEFAULT_ORDER.slice(); ui.hidden = [];
+    saveUi(); placeModule(); syncSettingsForm(); render();
+    toast('Layout Pi-hole restaurado!');
+  }
+
+  function openExternalPihole() {
+    const url = `http://${cfg.s3Ip}/pihole`;
+    try {
+      if (window.Tasmota && window.Tasmota.openBrowser) { window.Tasmota.openBrowser(url); return; }
+      if (window.Tasmota && window.Tasmota.openUrl) { window.Tasmota.openUrl(url); return; }
+    } catch (e) {}
+    window.open(url, '_blank');
+  }
   function openWeb() {
     const bg = document.getElementById('dkWebBg');
     const fr = document.getElementById('dkWebFrame');
     fr.src = `http://${cfg.s3Ip}/pihole`;
     bg.classList.add('open');
   }
-  function closeWeb() {
-    document.getElementById('dkWebBg').classList.remove('open');
+  function closeWeb() { document.getElementById('dkWebBg').classList.remove('open'); }
+
+  function openPiholeSettings() {
+    try { if (typeof toggleMenu === 'function') toggleMenu(false); } catch (e) {}
+    try { if (typeof openSheet === 'function') openSheet('settings'); } catch (e) {}
+    setTimeout(() => {
+      syncSettingsForm();
+      const box = document.getElementById('dkSetBox');
+      if (box) box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 150);
   }
-  function openCfg() {
-    document.getElementById('dkCfgS3').value = cfg.s3Ip;
-    document.getElementById('dkCfgC3').value = cfg.c3Ip;
-    document.getElementById('dkCfgS3User').value = cfg.s3User;
-    document.getElementById('dkCfgS3Pass').value = cfg.s3Pass;
-    document.getElementById('dkCfgMqHost').value = cfg.mqttHost;
-    document.getElementById('dkCfgMqPort').value = cfg.mqttPort;
-    document.getElementById('dkCfgMqUser').value = cfg.mqttUser;
-    document.getElementById('dkCfgMqPass').value = cfg.mqttPass;
-    document.getElementById('dkCfgBg').classList.add('open');
+
+  function syncSettingsForm() {
+    const g = id => document.getElementById(id);
+    if (!g('dkSetEn')) return;
+    g('dkSetEn').checked = ui.enabled;
+    g('dkSetKpi').checked = ui.showKpis;
+    g('dkSetPos').value = ui.pos;
+    g('dkSetSize').value = ui.size;
+    g('dkSetCols').value = String(ui.cols);
+    g('dkSetS3').value = cfg.s3Ip;
+    g('dkSetC3').value = cfg.c3Ip;
+    g('dkSetS3User').value = cfg.s3User;
+    g('dkSetS3Pass').value = cfg.s3Pass;
+    g('dkSetMqHost').value = cfg.mqttHost;
+    g('dkSetMqPort').value = cfg.mqttPort;
+    g('dkSetMqUser').value = cfg.mqttUser;
+    g('dkSetMqPass').value = cfg.mqttPass;
   }
-  function closeCfg() { document.getElementById('dkCfgBg').classList.remove('open'); }
-  function submitCfg() {
-    cfg.s3Ip = (document.getElementById('dkCfgS3').value || '192.168.3.28').trim();
-    cfg.c3Ip = (document.getElementById('dkCfgC3').value || '192.168.3.29').trim();
-    cfg.s3User = (document.getElementById('dkCfgS3User').value || 'admin').trim();
-    cfg.s3Pass = document.getElementById('dkCfgS3Pass').value || '';
-    cfg.mqttHost = (document.getElementById('dkCfgMqHost').value || '').trim();
-    cfg.mqttPort = (document.getElementById('dkCfgMqPort').value || '8084').trim();
-    cfg.mqttUser = (document.getElementById('dkCfgMqUser').value || '').trim();
-    cfg.mqttPass = document.getElementById('dkCfgMqPass').value || '';
-    saveCfg();
-    closeCfg();
-    toast('Configuração salva no celular!');
+
+  async function saveFromSettings(testAfter) {
+    const g = id => document.getElementById(id);
+    ui.enabled = g('dkSetEn').checked;
+    ui.showKpis = g('dkSetKpi').checked;
+    ui.pos = g('dkSetPos').value === 'bottom' ? 'bottom' : 'top';
+    ui.size = ['sm', 'md', 'lg'].includes(g('dkSetSize').value) ? g('dkSetSize').value : 'md';
+    ui.cols = Number(g('dkSetCols').value) === 2 ? 2 : 1;
+    cfg.s3Ip = (g('dkSetS3').value || '192.168.3.28').trim();
+    cfg.c3Ip = (g('dkSetC3').value || '192.168.3.29').trim();
+    cfg.s3User = (g('dkSetS3User').value || 'admin').trim();
+    cfg.s3Pass = g('dkSetS3Pass').value || '';
+    cfg.mqttHost = (g('dkSetMqHost').value || '').trim();
+    cfg.mqttPort = (g('dkSetMqPort').value || '8084').trim();
+    cfg.mqttUser = (g('dkSetMqUser').value || '').trim();
+    cfg.mqttPass = g('dkSetMqPass').value || '';
+    saveCfg(); saveUi(); syncNativeAuth(); placeModule(); render();
     if (mqttWs) { try { mqttWs.close(); } catch (e) {} mqttWs = null; }
-    pollStats();
+    const stEl = g('dkSetStatus');
+    if (testAfter) {
+      if (stEl) stEl.textContent = 'Testando conexão com ' + cfg.s3Ip + '...';
+      const ok = await pollStats();
+      if (stEl) stEl.textContent = ok
+        ? `OK! Conectado em LAN (${state.rttMs} ms) • ${fmtK(state.domains)} domínios`
+        : `Falhou LAN (${state.lastErr || 'sem resposta'}). ${cfg.mqttHost ? 'Usando fallback 5G MQTT.' : 'Configure EMQX ou verifique senha/Wi-Fi.'}`;
+    } else {
+      toast('Opções do Pi-hole salvas!');
+      pollStats();
+    }
   }
 
   function iconSvg(kind) {
-    if (kind === 'bulb') return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18h6M10 22h4M12 2a7 7 0 00-4 12.7c.7.6 1 1.3 1 2.3h6c0-1 .3-1.7 1-2.3A7 7 0 0012 2z"/></svg>';
-    if (kind === 'shield') return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
-    return '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v10M18.4 6.6a9 9 0 11-12.8 0"/></svg>';
+    if (kind === 'bulb') return '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18h6M10 22h4M12 2a7 7 0 00-4 12.7c.7.6 1 1.3 1 2.3h6c0-1 .3-1.7 1-2.3A7 7 0 0012 2z"/></svg>';
+    if (kind === 'shield') return '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>';
+    return '<svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2v10M18.4 6.6a9 9 0 11-12.8 0"/></svg>';
+  }
+
+  function cardHtml(cid, idx, total) {
+    const disUp = idx === 0 ? 'disabled' : '';
+    const disDn = idx === total - 1 ? 'disabled' : '';
+    const editCtrls = `<div class="dk-cedit">` +
+      `<button type="button" class="dk-mbtn" data-dk-mv="${cid}:-1" ${disUp}>▲</button>` +
+      `<button type="button" class="dk-mbtn" data-dk-mv="${cid}:1" ${disDn}>▼</button>` +
+      `<button type="button" class="dk-mbtn rem" data-dk-hide="${cid}">✕</button>` +
+      `</div>`;
+    if (cid === 'sanca') {
+      return `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">Sanca</span><span class="dk-tag">C3</span></div><div class="dk-sub">${state.c3Temp ? state.c3Temp + ' • ' : ''}Relé 1</div>${editCtrls}</div><button type="button" class="dk-tgl ${state.c3P1 ? 'on' : ''}" data-dk="p1">${iconSvg('bulb')}</button></div>`;
+    }
+    if (cid === 'spot') {
+      return `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">Spot</span><span class="dk-tag">C3</span></div><div class="dk-sub">Relé 2</div>${editCtrls}</div><button type="button" class="dk-tgl ${state.c3P2 ? 'on' : ''}" data-dk="p2">${iconSvg('bulb')}</button></div>`;
+    }
+    if (cid === 'pihole') {
+      return `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">Pi-hole DNS</span><span class="dk-tag g">S3</span></div><div class="dk-sub">${state.s3Temp ? state.s3Temp + ' • ' : ''}${fmtK(state.domains)} domínios</div><div class="dk-quick"><button type="button" class="dk-q" data-dk="pause5">5m</button><button type="button" class="dk-q" data-dk="pause15">15m</button><button type="button" class="dk-q" data-dk="pause60">1h</button></div>${editCtrls}</div><button type="button" class="dk-tgl ${state.active ? 'on g' : ''}" data-dk="pih">${iconSvg('shield')}</button></div>`;
+    }
+    return `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">DenkIA &amp; TV LG</span><span class="dk-tag p">WoL</span></div><div class="dk-sub">PC ${state.pcOn ? 'ON' : 'OFF'} • TV ${state.tvOn ? 'ON' : 'Standby'}</div><div class="dk-quick"><button type="button" class="dk-q" data-dk="pcOn">PC ON</button><button type="button" class="dk-q" data-dk="pcOff">PC OFF</button><button type="button" class="dk-q" data-dk="tvOn">TV ON</button><button type="button" class="dk-q" data-dk="tvOff">TV OFF</button><button type="button" class="dk-q" data-dk="volDown">-</button><button type="button" class="dk-q" data-dk="mute">Mudo</button><button type="button" class="dk-q" data-dk="volUp">+</button></div>${editCtrls}</div></div>`;
   }
 
   function render() {
     const root = document.getElementById('dkRoot');
     if (!root) return;
+    root.classList.toggle('dk-hidden', !ui.enabled);
     root.classList.toggle('collapsed', !!ui.collapsed);
+    root.classList.toggle('editing', !!ui.editing);
+    root.setAttribute('data-sz', ui.size);
+
     const badge = document.getElementById('dkBadge');
     badge.className = 'dk-badge ' + state.mode;
     badge.textContent = state.mode === 'lan' ? `LAN • ${state.rttMs}ms` : (state.mode === 'mqtt' ? '5G MQTT' : 'Offline');
 
+    const editBtn = document.getElementById('dkBtnEdit');
+    if (editBtn) editBtn.classList.toggle('active', !!ui.editing);
+
+    const kpis = document.getElementById('dkKpis');
+    if (kpis) kpis.classList.toggle('dk-hide', !ui.showKpis);
     const pct = state.total > 0 ? ((state.blocked / state.total) * 100).toFixed(1) + '%' : '0%';
     document.getElementById('dkKTotal').textContent = fmtK(state.total);
     document.getElementById('dkKBlk').textContent = fmtK(state.blocked);
     document.getElementById('dkKPct').textContent = pct;
     document.getElementById('dkKDom').textContent = fmtK(state.domains);
 
-    const body = document.getElementById('dkCards');
-    body.innerHTML =
-      `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">Sanca</span><span class="dk-tag">C3</span></div><div class="dk-sub">${state.c3Temp ? state.c3Temp + ' • ' : ''}Relé 1</div></div><button class="dk-tgl ${state.c3P1 ? 'on' : ''}" data-dk="p1">${iconSvg('bulb')}</button></div>` +
-      `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">Spot</span><span class="dk-tag">C3</span></div><div class="dk-sub">Relé 2</div></div><button class="dk-tgl ${state.c3P2 ? 'on' : ''}" data-dk="p2">${iconSvg('bulb')}</button></div>` +
-      `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">Pi-hole DNS</span><span class="dk-tag g">S3</span></div><div class="dk-sub">${state.s3Temp ? state.s3Temp + ' • ' : ''}${fmtK(state.domains)} domínios</div><div class="dk-quick"><button class="dk-q" data-dk="pause5">5m</button><button class="dk-q" data-dk="pause15">15m</button><button class="dk-q" data-dk="pause60">1h</button></div></div><button class="dk-tgl ${state.active ? 'on g' : ''}" data-dk="pih">${iconSvg('shield')}</button></div>` +
-      `<div class="dk-card"><div class="dk-cmain"><div class="dk-ctop"><span class="dk-cname">DenkIA &amp; TV LG</span><span class="dk-tag p">WoL</span></div><div class="dk-sub">PC ${state.pcOn ? 'ON' : 'OFF'} • TV ${state.tvOn ? 'ON' : 'Standby'}</div><div class="dk-quick"><button class="dk-q" data-dk="pcOn">PC ON</button><button class="dk-q" data-dk="pcOff">PC OFF</button><button class="dk-q" data-dk="tvOn">TV ON</button><button class="dk-q" data-dk="tvOff">TV OFF</button><button class="dk-q" data-dk="volDown">-</button><button class="dk-q" data-dk="mute">Mudo</button><button class="dk-q" data-dk="volUp">+</button></div></div></div>`;
+    document.querySelectorAll('[data-dk-pos]').forEach(b => b.classList.toggle('active', b.dataset.dkPos === ui.pos));
+    document.querySelectorAll('[data-dk-sz]').forEach(b => b.classList.toggle('active', b.dataset.dkSz === ui.size));
+    document.querySelectorAll('[data-dk-cols]').forEach(b => b.classList.toggle('active', Number(b.dataset.dkCols) === ui.cols));
+    const kb = document.getElementById('dkKpiTgl');
+    if (kb) kb.classList.toggle('active', !!ui.showKpis);
+
+    const cardsEl = document.getElementById('dkCards');
+    cardsEl.setAttribute('data-cols', String(ui.cols));
+    cardsEl.innerHTML = ui.order.map((cid, i) => cardHtml(cid, i, ui.order.length)).join('');
+
+    const hWrap = document.getElementById('dkHiddenChips');
+    if (hWrap) {
+      hWrap.classList.toggle('has', ui.hidden.length > 0);
+      hWrap.innerHTML = ui.hidden.length
+        ? '<span>Ocultos:</span>' + ui.hidden.map(cid => `<button type="button" class="dk-mbtn" data-dk-rest="${cid}">+ ${CARD_LABELS[cid] || cid}</button>`).join('')
+        : '';
+    }
+  }
+
+  function mountSettingsSection() {
+    const sb = document.getElementById('settingsBody');
+    if (!sb || document.getElementById('dkSetBox')) return;
+    const box = document.createElement('div');
+    box.id = 'dkSetBox';
+    box.className = 'dk-set-box';
+    box.innerHTML =
+      `<h3><span>DenkIA • Pi-hole</span><button type="button" class="dk-btn amber" id="dkSetOpenWeb">Abrir /pihole</button></h3>` +
+      `<label class="dk-set-row"><span>Mostrar módulo na tela inicial</span><input type="checkbox" id="dkSetEn" style="width:20px;height:20px"></label>` +
+      `<label class="dk-set-row"><span>Mostrar faixa de KPIs</span><input type="checkbox" id="dkSetKpi" style="width:20px;height:20px"></label>` +
+      `<div class="dk-set-grid">` +
+      `<label class="dk-field">Posição<select id="dkSetPos"><option value="top">Topo da tela</option><option value="bottom">Abaixo dos switches</option></select></label>` +
+      `<label class="dk-field">Tamanho<select id="dkSetSize"><option value="sm">Pequeno (P)</option><option value="md">Médio (M)</option><option value="lg">Grande (G)</option></select></label>` +
+      `</div>` +
+      `<label class="dk-field">Colunas dos cards<select id="dkSetCols"><option value="1">1 coluna (lista)</option><option value="2">2 colunas (compacto)</option></select></label>` +
+      `<div class="dk-set-grid">` +
+      `<label class="dk-field">IP ESP32-S3 (Pi-hole)<input id="dkSetS3" placeholder="192.168.3.28"></label>` +
+      `<label class="dk-field">IP ESP32-C3 (Relés)<input id="dkSetC3" placeholder="192.168.3.29"></label>` +
+      `</div>` +
+      `<div class="dk-set-grid">` +
+      `<label class="dk-field">Usuário S3<input id="dkSetS3User" placeholder="admin"></label>` +
+      `<label class="dk-field">Senha Web S3 (opcional)<input id="dkSetS3Pass" type="password" placeholder="vazio = sem senha"></label>` +
+      `</div>` +
+      `<div style="font-size:.72rem;color:#9ca3af;margin-top:2px">Fallback 5G (EMQX Cloud WSS — fica salvo só neste celular)</div>` +
+      `<div class="dk-set-grid">` +
+      `<label class="dk-field">EMQX Host<input id="dkSetMqHost" placeholder="xxxx.emqxsl.com"></label>` +
+      `<label class="dk-field">Porta WSS<input id="dkSetMqPort" placeholder="8084"></label>` +
+      `</div>` +
+      `<div class="dk-set-grid">` +
+      `<label class="dk-field">EMQX Usuário<input id="dkSetMqUser"></label>` +
+      `<label class="dk-field">EMQX Senha<input id="dkSetMqPass" type="password"></label>` +
+      `</div>` +
+      `<div id="dkSetStatus" style="font-size:.74rem;color:#9ca3af"></div>` +
+      `<div style="display:flex;gap:7px;flex-wrap:wrap;margin-top:2px">` +
+      `<button type="button" class="dk-btn amber" id="dkSetSave">Salvar</button>` +
+      `<button type="button" class="dk-btn" id="dkSetTest">Testar Conexão</button>` +
+      `<button type="button" class="dk-btn" id="dkSetExt">Navegador</button>` +
+      `</div>`;
+
+    const closeBtn = sb.querySelector('.setclose');
+    if (closeBtn) sb.insertBefore(box, closeBtn);
+    else sb.appendChild(box);
+
+    document.getElementById('dkSetSave').addEventListener('click', () => saveFromSettings(false));
+    document.getElementById('dkSetTest').addEventListener('click', () => saveFromSettings(true));
+    document.getElementById('dkSetOpenWeb').addEventListener('click', openWeb);
+    document.getElementById('dkSetExt').addEventListener('click', openExternalPihole);
+    syncSettingsForm();
+  }
+
+  function mountMenuShortcut() {
+    const menu = document.getElementById('menu');
+    if (!menu || document.getElementById('dkMenuBtn')) return;
+    const btn = document.createElement('button');
+    btn.id = 'dkMenuBtn';
+    btn.setAttribute('role', 'menuitem');
+    btn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2" d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg> Pi-hole &amp; DenkIA <span style="opacity:.6;font-weight:400;font-size:.8em">ajustes</span>';
+    btn.addEventListener('click', openPiholeSettings);
+    const closeBtn = menu.querySelector('.mn-close');
+    if (closeBtn) menu.insertBefore(btn, closeBtn);
+    else menu.appendChild(btn);
   }
 
   function mount() {
-    const main = document.querySelector('main') || document.body;
+    hookBridgeCallback();
+    syncNativeAuth();
+
     const wrap = document.createElement('section');
     wrap.id = 'dkRoot';
     wrap.className = 'dk-wrap';
+    wrap.setAttribute('data-sz', ui.size);
     wrap.innerHTML =
-      `<div class="dk-head" id="dkHead"><div class="dk-title"><span>DenkIA • Pi-hole</span><span class="dk-badge off" id="dkBadge">...</span></div><div class="dk-hbtns"><button type="button" class="dk-btn amber" id="dkBtnWeb">/pihole</button><button type="button" class="dk-btn" id="dkBtnCfg">Config</button></div></div>` +
-      `<div class="dk-body"><div class="dk-kpis"><div class="dk-kpi"><div class="l">Consultas</div><div class="v" id="dkKTotal">0</div></div><div class="dk-kpi"><div class="l">Bloq.</div><div class="v a" id="dkKBlk">0</div></div><div class="dk-kpi"><div class="l">Taxa</div><div class="v g" id="dkKPct">0%</div></div><div class="dk-kpi"><div class="l">Lista</div><div class="v b" id="dkKDom">0</div></div></div><div id="dkCards" style="display:flex;flex-direction:column;gap:7px"></div></div>`;
-    main.insertBefore(wrap, main.firstChild);
+      `<div class="dk-head" id="dkHead">` +
+        `<div class="dk-title"><span>DenkIA • Pi-hole</span><span class="dk-badge off" id="dkBadge">...</span></div>` +
+        `<div class="dk-hbtns">` +
+          `<button type="button" class="dk-btn" id="dkBtnEdit" title="Mover e ajustar">✎ Ajustar</button>` +
+          `<button type="button" class="dk-btn amber" id="dkBtnWeb">/pihole</button>` +
+          `<button type="button" class="dk-btn" id="dkBtnCfg">⚙</button>` +
+        `</div>` +
+      `</div>` +
+      `<div class="dk-editbar" id="dkEditBar">` +
+        `<span class="dk-seg"><button type="button" data-dk-pos="top">▲ Topo</button><button type="button" data-dk-pos="bottom">▼ Abaixo</button></span>` +
+        `<span class="dk-seg"><button type="button" data-dk-sz="sm">P</button><button type="button" data-dk-sz="md">M</button><button type="button" data-dk-sz="lg">G</button></span>` +
+        `<span class="dk-seg"><button type="button" data-dk-cols="1">1 col</button><button type="button" data-dk-cols="2">2 cols</button></span>` +
+        `<button type="button" class="dk-btn" id="dkKpiTgl">KPIs</button>` +
+        `<button type="button" class="dk-btn" id="dkResetBtn">↺ Padrão</button>` +
+        `<div class="dk-hidden-chips" id="dkHiddenChips"></div>` +
+      `</div>` +
+      `<div class="dk-body">` +
+        `<div class="dk-kpis" id="dkKpis">` +
+          `<div class="dk-kpi"><div class="l">Consultas</div><div class="v" id="dkKTotal">0</div></div>` +
+          `<div class="dk-kpi"><div class="l">Bloq.</div><div class="v a" id="dkKBlk">0</div></div>` +
+          `<div class="dk-kpi"><div class="l">Taxa</div><div class="v g" id="dkKPct">0%</div></div>` +
+          `<div class="dk-kpi"><div class="l">Lista</div><div class="v b" id="dkKDom">0</div></div>` +
+        `</div>` +
+        `<div class="dk-cards" id="dkCards" data-cols="1"></div>` +
+      `</div>`;
+
+    document.body.appendChild(wrap);
+    placeModule();
 
     document.body.insertAdjacentHTML('beforeend',
-      `<div class="dk-web-bg" id="dkWebBg"><div class="dk-web-bar"><span>DenkIA • Painel /pihole</span><button type="button" class="dk-btn" id="dkWebClose">← Voltar</button></div><iframe class="dk-web-frame" id="dkWebFrame"></iframe></div>` +
-      `<div class="dk-modal-bg" id="dkCfgBg"><div class="dk-modal"><h3>Configuração DenkIA (local no celular)</h3>` +
-      `<label class="dk-field">IP ESP32-S3 (Pi-hole)<input id="dkCfgS3"></label>` +
-      `<label class="dk-field">IP ESP32-C3 (Relés)<input id="dkCfgC3"></label>` +
-      `<label class="dk-field">Usuário S3 (se tiver senha)<input id="dkCfgS3User"></label>` +
-      `<label class="dk-field">Senha Web S3 (opcional)<input id="dkCfgS3Pass" type="password"></label>` +
-      `<label class="dk-field">EMQX Cloud Host (5G fallback)<input id="dkCfgMqHost" placeholder="xxxx.emqxsl.com"></label>` +
-      `<label class="dk-field">EMQX WSS Port<input id="dkCfgMqPort" value="8084"></label>` +
-      `<label class="dk-field">EMQX Usuário<input id="dkCfgMqUser"></label>` +
-      `<label class="dk-field">EMQX Senha<input id="dkCfgMqPass" type="password"></label>` +
-      `<div style="display:flex;gap:8px;justify-content:flex-end;margin-top:4px"><button type="button" class="dk-btn" id="dkCfgCancel">Cancelar</button><button type="button" class="dk-btn amber" id="dkCfgSave">Salvar</button></div>` +
-      `</div></div><div class="dk-toast" id="dkToast"></div>`
+      `<div class="dk-web-bg" id="dkWebBg">` +
+        `<div class="dk-web-bar">` +
+          `<span>DenkIA • /pihole</span>` +
+          `<div style="display:flex;gap:6px">` +
+            `<button type="button" class="dk-btn" id="dkWebExt">Externo</button>` +
+            `<button type="button" class="dk-btn amber" id="dkWebClose">← Voltar</button>` +
+          `</div>` +
+        `</div>` +
+        `<iframe class="dk-web-frame" id="dkWebFrame"></iframe>` +
+      `</div>` +
+      `<div class="dk-toast" id="dkToast"></div>`
     );
+
+    mountSettingsSection();
+    mountMenuShortcut();
 
     document.getElementById('dkHead').addEventListener('click', e => {
       if (e.target.closest('button')) return;
       ui.collapsed = !ui.collapsed; saveUi(); render();
     });
+    document.getElementById('dkBtnEdit').addEventListener('click', () => {
+      ui.editing = !ui.editing;
+      if (ui.editing) ui.collapsed = false;
+      render();
+    });
     document.getElementById('dkBtnWeb').addEventListener('click', openWeb);
+    document.getElementById('dkBtnCfg').addEventListener('click', openPiholeSettings);
     document.getElementById('dkWebClose').addEventListener('click', closeWeb);
-    document.getElementById('dkBtnCfg').addEventListener('click', openCfg);
-    document.getElementById('dkCfgCancel').addEventListener('click', closeCfg);
-    document.getElementById('dkCfgSave').addEventListener('click', submitCfg);
+    document.getElementById('dkWebExt').addEventListener('click', openExternalPihole);
+
+    document.getElementById('dkEditBar').addEventListener('click', e => {
+      const p = e.target.closest('[data-dk-pos]');
+      if (p) { ui.pos = p.dataset.dkPos; saveUi(); placeModule(); render(); return; }
+      const s = e.target.closest('[data-dk-sz]');
+      if (s) { ui.size = s.dataset.dkSz; saveUi(); render(); return; }
+      const c = e.target.closest('[data-dk-cols]');
+      if (c) { ui.cols = Number(c.dataset.dkCols); saveUi(); render(); return; }
+      const r = e.target.closest('[data-dk-rest]');
+      if (r) { restoreCard(r.dataset.dkRest); return; }
+      if (e.target.closest('#dkKpiTgl')) { ui.showKpis = !ui.showKpis; saveUi(); render(); return; }
+      if (e.target.closest('#dkResetBtn')) { resetLayout(); return; }
+    });
 
     wrap.addEventListener('click', e => {
+      const mv = e.target.closest('[data-dk-mv]');
+      if (mv) {
+        const parts = mv.dataset.dkMv.split(':');
+        moveCard(parts[0], Number(parts[1]));
+        return;
+      }
+      const hd = e.target.closest('[data-dk-hide]');
+      if (hd) { hideCard(hd.dataset.dkHide); return; }
       const b = e.target.closest('[data-dk]');
       if (!b) return;
       const a = b.dataset.dk;

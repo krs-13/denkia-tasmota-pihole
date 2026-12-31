@@ -1,4 +1,4 @@
-/* DenkIA Overlay — Pi-hole ESP32-S3/C3 + LAN/MQTT */
+/* DenkIA Overlay — Pi-hole ESP32-S3/C3 + Native Bridge + Customization */
 .dk-wrap {
   margin: 10px 0 14px;
   background: #16161a;
@@ -8,28 +8,31 @@
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
   color: #f3f4f6;
 }
+.dk-wrap.dk-hidden { display: none !important; }
 .dk-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 9px 11px;
   background: #1c1c22;
   border-bottom: 1px solid #282832;
   cursor: pointer;
   user-select: none;
+  flex-wrap: wrap;
 }
 .dk-wrap.collapsed .dk-head { border-bottom: none; }
-.dk-wrap.collapsed .dk-body { display: none; }
+.dk-wrap.collapsed .dk-body,
+.dk-wrap.collapsed .dk-editbar { display: none !important; }
 .dk-title {
   display: flex;
   align-items: center;
   gap: 7px;
-  font-size: 0.9rem;
+  font-size: 0.88rem;
   font-weight: 700;
 }
 .dk-badge {
-  font-size: 0.68rem;
+  font-size: 0.66rem;
   font-weight: 700;
   padding: 2px 7px;
   border-radius: 999px;
@@ -41,14 +44,14 @@
 .dk-badge.lan { background: rgba(34,197,94,.16); color: #4ade80; border-color: rgba(34,197,94,.38); }
 .dk-badge.mqtt { background: rgba(245,158,11,.15); color: #fbbf24; border-color: rgba(245,158,11,.4); }
 .dk-badge.off { background: rgba(239,68,68,.15); color: #f87171; border-color: rgba(239,68,68,.38); }
-.dk-hbtns { display: flex; align-items: center; gap: 5px; }
+.dk-hbtns { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
 .dk-btn {
   border: 1px solid #323240;
   background: #141418;
   color: #e5e7eb;
-  font-size: 0.72rem;
+  font-size: 0.7rem;
   font-weight: 600;
-  padding: 5px 9px;
+  padding: 5px 8px;
   border-radius: 8px;
   cursor: pointer;
 }
@@ -58,8 +61,58 @@
   border-color: rgba(245,158,11,.48);
   color: #fbbf24;
 }
+.dk-btn.active {
+  background: rgba(245,158,11,.24);
+  border-color: #f59e0b;
+  color: #fbbf24;
+}
+/* Edit bar (move, resize, columns, KPIs, reset) */
+.dk-editbar {
+  display: none;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  padding: 8px 10px;
+  background: #121217;
+  border-bottom: 1px solid #282832;
+  font-size: 0.7rem;
+  color: #9ca3af;
+}
+.dk-wrap.editing .dk-editbar { display: flex; }
+.dk-seg {
+  display: inline-flex;
+  background: #0d0d11;
+  border: 1px solid #2b2b36;
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
+.dk-seg button {
+  border: none;
+  background: transparent;
+  color: #9ca3af;
+  font-size: 0.68rem;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: 5px;
+  cursor: pointer;
+}
+.dk-seg button.active {
+  background: rgba(245,158,11,.2);
+  color: #fbbf24;
+}
+.dk-hidden-chips {
+  display: none;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  width: 100%;
+  padding-top: 4px;
+  border-top: 1px dashed #2b2b36;
+}
+.dk-hidden-chips.has { display: flex; }
 .dk-body {
-  padding: 10px;
+  padding: 9px;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -69,6 +122,7 @@
   grid-template-columns: repeat(4, 1fr);
   gap: 6px;
 }
+.dk-kpis.dk-hide { display: none; }
 .dk-kpi {
   background: #1c1c22;
   border: 1px solid #282832;
@@ -76,25 +130,47 @@
   padding: 7px 5px;
   text-align: center;
 }
-.dk-kpi .l { font-size: 0.62rem; color: #71717a; text-transform: uppercase; letter-spacing: .04em; }
-.dk-kpi .v { font-size: 0.9rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.dk-kpi .l { font-size: 0.61rem; color: #71717a; text-transform: uppercase; letter-spacing: .04em; }
+.dk-kpi .v { font-size: 0.88rem; font-weight: 700; margin-top: 2px; font-variant-numeric: tabular-nums; }
 .dk-kpi .v.a { color: #fbbf24; }
 .dk-kpi .v.g { color: #4ade80; }
 .dk-kpi .v.b { color: #60a5fa; }
+.dk-cards {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 7px;
+}
+.dk-cards[data-cols="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .dk-card {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   background: #1c1c22;
   border: 1px solid #282832;
   border-radius: 12px;
   padding: 9px 10px;
+  min-width: 0;
 }
+/* Size/Density modes */
+.dk-wrap[data-sz="sm"] .dk-body { padding: 6px; gap: 5px; }
+.dk-wrap[data-sz="sm"] .dk-cards { gap: 5px; }
+.dk-wrap[data-sz="sm"] .dk-card { padding: 6px 8px; border-radius: 10px; gap: 6px; }
+.dk-wrap[data-sz="sm"] .dk-cname { font-size: 0.8rem; }
+.dk-wrap[data-sz="sm"] .dk-tgl { width: 36px; height: 36px; border-radius: 9px; }
+.dk-wrap[data-sz="sm"] .dk-kpi { padding: 5px 3px; }
+.dk-wrap[data-sz="sm"] .dk-kpi .v { font-size: 0.78rem; }
+.dk-wrap[data-sz="lg"] .dk-body { padding: 12px; gap: 10px; }
+.dk-wrap[data-sz="lg"] .dk-card { padding: 13px 12px; border-radius: 14px; }
+.dk-wrap[data-sz="lg"] .dk-cname { font-size: 0.98rem; }
+.dk-wrap[data-sz="lg"] .dk-tgl { width: 52px; height: 52px; border-radius: 13px; }
+
 .dk-cmain { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
-.dk-ctop { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
-.dk-cname { font-size: 0.88rem; font-weight: 700; color: #f3f4f6; }
+.dk-ctop { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.dk-cname { font-size: 0.87rem; font-weight: 700; color: #f3f4f6; }
 .dk-tag {
-  font-size: 0.63rem;
+  font-size: 0.62rem;
   font-weight: 700;
   padding: 1px 6px;
   border-radius: 5px;
@@ -105,19 +181,38 @@
 .dk-tag.g { background: rgba(34,197,94,.15); color: #4ade80; border-color: rgba(34,197,94,.35); }
 .dk-tag.p { background: rgba(168,85,247,.16); color: #c084fc; border-color: rgba(168,85,247,.35); }
 .dk-tag.a { background: rgba(245,158,11,.15); color: #fbbf24; border-color: rgba(245,158,11,.4); }
-.dk-sub { font-size: 0.7rem; color: #9ca3af; }
+.dk-sub { font-size: 0.69rem; color: #9ca3af; }
 .dk-quick { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 2px; }
 .dk-q {
   border: 1px solid #2e2e3a;
   background: #121216;
   color: #cbd5e1;
-  font-size: 0.68rem;
+  font-size: 0.66rem;
   font-weight: 600;
-  padding: 3px 7px;
+  padding: 3px 6px;
   border-radius: 6px;
   cursor: pointer;
 }
 .dk-q:active { border-color: #f59e0b; color: #fbbf24; }
+.dk-cedit {
+  display: none;
+  gap: 3px;
+  margin-top: 3px;
+  align-items: center;
+}
+.dk-wrap.editing .dk-cedit { display: flex; }
+.dk-mbtn {
+  border: 1px solid #333340;
+  background: #121216;
+  color: #d1d5db;
+  font-size: 0.66rem;
+  font-weight: 700;
+  padding: 2px 7px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.dk-mbtn.rem { color: #f87171; border-color: rgba(239,68,68,.35); }
+.dk-mbtn:disabled { opacity: .35; }
 .dk-tgl {
   width: 44px;
   height: 44px;
@@ -144,40 +239,46 @@
   color: #4ade80;
   box-shadow: 0 0 14px rgba(34,197,94,.25);
 }
-.dk-modal-bg {
-  position: fixed;
-  inset: 0;
-  background: rgba(0,0,0,.78);
-  z-index: 99990;
-  display: none;
-  align-items: center;
-  justify-content: center;
-  padding: 14px;
-}
-.dk-modal-bg.open { display: flex; }
-.dk-modal {
-  width: 100%;
-  max-width: 420px;
-  max-height: 90vh;
-  overflow-y: auto;
-  background: #18181f;
-  border: 1px solid #323240;
-  border-radius: 16px;
-  padding: 14px;
-  color: #f3f4f6;
+/* Native Settings Box inside #settingsBody */
+.dk-set-box {
+  border: 1px solid var(--line, #282832);
+  border-radius: 12px;
+  padding: 12px;
+  margin: 14px 0;
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 8px;
 }
-.dk-modal h3 { margin: 0; font-size: 0.96rem; }
+.dk-set-box h3 {
+  margin: 0;
+  font-size: 0.94rem;
+  color: var(--ink, #f3f4f6);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.dk-set-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+  color: var(--ink, #e5e7eb);
+}
+.dk-set-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
 .dk-field { display: flex; flex-direction: column; gap: 3px; font-size: 0.74rem; color: #9ca3af; }
-.dk-field input {
+.dk-field input, .dk-field select {
   background: #101015;
   border: 1px solid #2f2f3c;
   border-radius: 8px;
   color: #f3f4f6;
-  padding: 8px 10px;
-  font-size: 0.84rem;
+  padding: 7px 9px;
+  font-size: 0.82rem;
 }
 .dk-web-bg {
   position: fixed;
@@ -192,11 +293,12 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 10px 12px;
   background: #16161a;
   border-bottom: 1px solid #282832;
   color: #f3f4f6;
-  font-size: 0.86rem;
+  font-size: 0.84rem;
   font-weight: 700;
 }
 .dk-web-frame { flex: 1; border: none; width: 100%; background: #0e0e11; }
